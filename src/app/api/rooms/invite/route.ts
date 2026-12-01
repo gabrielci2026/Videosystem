@@ -30,7 +30,8 @@ export async function POST(request: Request) {
     });
     return NextResponse.json({ sentCount: users.length, emailQueued: true });
   }
-  const room = await prisma.callRoom.upsert({ where: { roomName: parsed.data.roomName }, update: {}, create: { roomName: parsed.data.roomName, ownerId: organizer.id } });
+  const room = await prisma.callRoom.findUnique({ where: { roomName: parsed.data.roomName } });
+  if (!room) return NextResponse.json({ error: "La sala no existe." }, { status: 404 });
   if (room.ownerId !== organizer.id) return NextResponse.json({ error: "Solo el propietario puede invitar usuarios" }, { status: 403 });
   await prisma.callRoomMember.createMany({ data: parsed.data.userIds.map((userId) => ({ roomId: room.id, userId })), skipDuplicates: true });
   sendEmailAfterResponse("room-invites", async () => {

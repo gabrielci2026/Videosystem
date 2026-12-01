@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { createHmac, randomUUID } from "node:crypto";
 import { AccessToken, TrackSource } from "livekit-server-sdk";
 import { z } from "zod";
 import { getCurrentUser } from "@/lib/auth";
@@ -8,7 +9,10 @@ import { readJsonBody } from "@/lib/request-body";
 import { isLiveKitParticipantConnected } from "@/lib/livekit-admin";
 import { getMeetingAccessState } from "@/lib/meeting-access";
 
-const input = z.object({ roomName: z.string().min(3).max(120).regex(/^[a-zA-Z0-9_-]+$/) });
+const input = z.object({
+  roomName: z.string().min(3).max(120).regex(/^[a-zA-Z0-9_-]+$/).optional(),
+  createRoom: z.boolean().optional(),
+});
 
 export async function POST(request: Request) {
   if (!isSameOrigin(request)) return NextResponse.json({ error: "Origen no permitido" }, { status: 403 });
@@ -19,10 +23,24 @@ export async function POST(request: Request) {
   if (!process.env.LIVEKIT_URL || !process.env.LIVEKIT_API_KEY || !process.env.LIVEKIT_API_SECRET) {
     return NextResponse.json({ error: "LiveKit no está configurado en el servidor. Reinicia pnpm dev después de revisar .env." }, { status: 503 });
   }
+  const e2eeSecret = process.env.LIVEKIT_E2EE_SECRET;
+  if (!e2eeSecret || Buffer.byteLength(e2eeSecret) < 32) {
+    return NextResponse.json({ error: "LiveKit E2EE no está configurado correctamente en el servidor." }, { status: 503 });
+  }
   if (process.env.NODE_ENV === "production" && !process.env.LIVEKIT_URL.startsWith("wss://")) {
     return NextResponse.json({ error: "LiveKit debe usar wss:// en produccion" }, { status: 503 });
   }
-  const { roomName } = parsed.data;
+  let roomName = parsed.data.roomName;
+  if (!roomName) {
+    if (!parsed.data.createRoom || user.role === "GUEST") {
+      return NextResponse.json({ error: "Elige una sala existente o crea una sala nueva." }, { status: 400 });
+    }
+    roomName = "call-" + randomUUID();
+    await prisma.callRoom.create({ data: { roomName, ownerId: user.id } });
+  }
+  const e2eeKey = createHmac("sha256", e2eeSecret)
+    .update("videosystem/livekit/e2ee/" + roomName)
+    .digest("base64url");
   const guestInvitation = user.role === "GUEST"
     ? await prisma.invitation.findFirst({
         where: { acceptedById: user.id, roomName, acceptedAt: { not: null }, expiresAt: { gt: new Date() } },
@@ -38,18 +56,8 @@ export async function POST(request: Request) {
     const allowed = meeting.organizerId === user.id || meeting.invites.some((invite) => invite.userId === user.id);
     if (!allowed || (user.role === "GUEST" && !guestInvitation)) return NextResponse.json({ error: "No estás invitado a esta reunión" }, { status: 403 });
   } else {
-    let room = await prisma.callRoom.findUnique({ where: { roomName }, include: { members: { select: { userId: true } } } });
-    if (!room) {
-      if (user.role === "GUEST") return NextResponse.json({ error: "No estás invitado a esta sala" }, { status: 403 });
-      // Upsert makes two first-time joins converge on one owner instead of
-      // turning the unique constraint race into a 500 response.
-      room = await prisma.callRoom.upsert({
-        where: { roomName },
-        update: {},
-        create: { roomName, ownerId: user.id },
-        include: { members: { select: { userId: true } } },
-      });
-    }
+    const room = await prisma.callRoom.findUnique({ where: { roomName }, include: { members: { select: { userId: true } } } });
+    if (!room) return NextResponse.json({ error: "La sala no existe o el enlace ya no está disponible." }, { status: 404 });
     if ((room.ownerId !== user.id && !room.members.some((member) => member.userId === user.id)) || (user.role === "GUEST" && !guestInvitation)) {
       return NextResponse.json({ error: "No estás invitado a esta sala" }, { status: 403 });
     }
@@ -81,6 +89,13 @@ export async function POST(request: Request) {
     canPublishSources,
     canPublishData: user.role !== "GUEST",
   });
-  return NextResponse.json({ token: await token.toJwt(), url: process.env.LIVEKIT_URL, isCreator, creatorId: meeting?.organizerId ?? roomOwner?.ownerId ?? null });
+  return NextResponse.json({
+    token: await token.toJwt(),
+    url: process.env.LIVEKIT_URL,
+    roomName,
+    e2eeKey,
+    isCreator,
+    creatorId: meeting?.organizerId ?? roomOwner?.ownerId ?? null,
+  }, { headers: { "Cache-Control": "no-store, private" } });
 }
 

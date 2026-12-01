@@ -29,7 +29,7 @@ if (!fs.existsSync(envPath)) {
 const values = parseEnv(fs.readFileSync(envPath, "utf8"));
 const required = [
   "DATABASE_URL", "APP_URL", "NEXT_PUBLIC_APP_URL", "TRUST_PROXY",
-  "LIVEKIT_URL", "LIVEKIT_ADMIN_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "LIVEKIT_NODE_IP",
+  "LIVEKIT_URL", "LIVEKIT_ADMIN_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "LIVEKIT_E2EE_SECRET", "LIVEKIT_NODE_IP",
   "SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_REQUIRE_TLS", "SMTP_USER",
   "SMTP_PASS", "SMTP_FROM", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB",
 ];
@@ -74,12 +74,21 @@ if (values.TRUST_PROXY.toLowerCase() !== "true") {
   console.error("TRUST_PROXY debe ser true cuando la app esta detras de un proxy HTTPS.");
   process.exit(1);
 }
-if (["0.0.0.0", "::"].includes(values.PUBLISH_HOST?.trim())) {
-  console.error("PUBLISH_HOST no puede ser una interfaz publica comodin; usa 127.0.0.1 con Tailscale Serve o la IP Tailscale con Caddy.");
-  process.exit(1);
-}
 if (!useExample && !/^100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(values.LIVEKIT_NODE_IP.trim())) {
   console.error("LIVEKIT_NODE_IP debe ser una IP IPv4 de Tailscale dentro del rango 100.64.0.0/10.");
+  process.exit(1);
+}
+if (!useExample && values.LIVEKIT_E2EE_SECRET.length < 43) {
+  console.error("LIVEKIT_E2EE_SECRET debe contener al menos 32 bytes aleatorios codificados en base64url (43 caracteres).");
+  process.exit(1);
+}
+if (!useExample && values.LIVEKIT_E2EE_SECRET === values.LIVEKIT_API_SECRET) {
+  console.error("LIVEKIT_E2EE_SECRET debe ser distinto de LIVEKIT_API_SECRET.");
+  process.exit(1);
+}
+const rtcBindHost = (values.LIVEKIT_RTC_BIND_HOST || "127.0.0.1").trim();
+if (rtcBindHost !== "127.0.0.1" && rtcBindHost !== values.LIVEKIT_NODE_IP.trim()) {
+  console.error("LIVEKIT_RTC_BIND_HOST debe ser 127.0.0.1 con Tailscale Serve o coincidir con LIVEKIT_NODE_IP con Caddy.");
   process.exit(1);
 }
 const meetingAccessWindowHours = Number(values.MEETING_ACCESS_WINDOW_HOURS ?? 24);

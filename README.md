@@ -43,30 +43,81 @@ Ejecutar `pnpm test:camera` para las pruebas de regresión en Chrome/Chromium/Ed
 - Las contrasenas se almacenan con bcrypt y las sesiones usan cookies HttpOnly firmadas.
 - Las contrasenas deben cambiarse cada 30 dias; una cuenta vencida solo puede acceder al formulario de actualizacion desde Mi perfil.
 - Los OTP nuevos se generan con aleatoriedad criptográfica, se almacenan con hash y se consumen una sola vez.
+- La resolución de invitaciones comprueba expiresAt y es de solo lectura; el registro reclama la invitación una sola vez dentro de una transacción. El GET con token en query queda solo por compatibilidad mientras expiran los enlaces antiguos.
+- Se conserva OTP porque las cuentas aún autentican con contraseña y no hay inicio de sesión federado de Tailscale que exija MFA para todas las rutas.
+- Se conserva GUEST porque las invitaciones externas permiten entrar a personas que no pertenecen a la tailnet; la pertenencia a Tailscale no sustituye los permisos de sala.
 - Las invitaciones nuevas llevan el token en el fragmento de la URL y lo canjean por POST, para que no aparezca en los logs del proxy ni en el historial de solicitudes del servidor. Los enlaces antiguos con `?invite=` siguen siendo aceptados temporalmente.
-- En producción, los controles de límite por dirección solo se activan si el proxy entrega una IP confiable mediante `X-Real-IP` o el último valor de `X-Forwarded-For`; nunca se usa un bucket común para solicitudes sin IP identificable. Los límites por cuenta/email siguen activos siempre.
+- El rate limit usa la IP de la petición o el último valor de X-Forwarded-For entregado por un proxy de confianza. Ignora X-Real-IP, que puede conservar un valor enviado por el cliente en Tailscale Serve. No crea fingerprints del navegador. Sin IP fiable, siguen activos los límites por cuenta, email y organizador.
+- Si TRUST_PROXY=true, el proxy debe eliminar el X-Forwarded-For que envía el cliente y escribir la IP real; la app solo se publica a través del proxy y queda ligada a loopback.
 - El rate limiting se persiste en PostgreSQL, por lo que se comparte entre réplicas; conviene vigilar el crecimiento de la tabla y ejecutar la retención periódicamente.
-- El chat de llamada persiste su historial en PostgreSQL y distribuye mensajes en LiveKit; queda pendiente unificar ambas vías en una única fuente de verdad.
+- El chat de llamada usa PostgreSQL como registro canónico y LiveKit solo distribuye en tiempo real el ID del mensaje guardado. Al reconectar se vuelve a cargar el historial; los IDs de cliente hacen idempotentes los reintentos.
+- Las salas ad hoc y las reuniones nuevas reciben nombres opacos generados por el servidor. El nombre no concede acceso: cada token queda limitado a la sala y a los permisos del usuario.
 - Las migraciones nuevas deben versionarse con `prisma migrate`; `db:push` queda reservado para prototipos locales.
 - LiveKit corre dentro de la infraestructura propia. `--dev` es solo para desarrollo local.
 - Los archivos no se habilitan dentro de llamadas. El módulo de Mensajes tampoco expone adjuntos hasta contar con un almacenamiento y análisis de seguridad dedicado.
-- El cifrado E2E de medios es incompatible con grabacion server-side y ciertas funciones de procesamiento. Por eso la grabacion queda desactivada por defecto hasta decidir la politica definitiva.
+- E2EE está habilitado para audio, video y datachannels de LiveKit. La app entrega a cada participante autorizado una clave distinta por sala, derivada de LIVEKIT_E2EE_SECRET. El backend de la aplicación conoce ese secreto; E2EE impide que el SFU de LiveKit lea el contenido, pero no protege frente al backend ni cifra el historial de chat guardado en PostgreSQL. El texto del chat se sirve por la API de la app; por LiveKit solo se distribuye el ID del mensaje.
+- Las claves no tienen rotación automática por participante. La revocación expulsa al invitado y bloquea nuevos tokens, pero no borra una clave que ya recibió. Los mensajes persistidos en PostgreSQL siguen siendo legibles para la aplicación.
 
 ## Producción
 
-Antes de publicar hay que retirar Mailpit, usar HTTPS, no exponer PostgreSQL, configurar backups y revisar las credenciales iniciales.
-Con Tailscale Serve usa este esquema:
-    PUBLISH_HOST=127.0.0.1
+Antes de publicar, valida la plantilla con pnpm validate:production --example, usa HTTPS, no expongas PostgreSQL y configura backups. No despliegues hasta probar la señalización y el transporte de medios desde los dispositivos previstos.
+
+Genera LIVEKIT_E2EE_SECRET con un valor aleatorio de 32 bytes codificado en base64url. Por ejemplo, ejecuta node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" y copia el resultado al archivo de entorno de producción. Ese secreto no se versiona.
+
+### Tailscale Serve
+
+Mantén la app y LiveKit ligados a loopback. Configura estas variables en el archivo de producción:
+
     APP_URL=https://NODO.TAILNET.ts.net
     LIVEKIT_URL=wss://NODO.TAILNET.ts.net:7880
     LIVEKIT_ADMIN_URL=http://livekit:7880
     LIVEKIT_NODE_IP=100.x.y.z
+    LIVEKIT_RTC_BIND_HOST=127.0.0.1
 
-Después de levantar Compose, configura Serve en el servidor:
+Con la infraestructura arriba, configura Serve:
+
     tailscale serve --https=443 3000
     tailscale serve --tls-terminated-tcp=7880 tcp://127.0.0.1:7880
     tailscale serve --tcp=7881 tcp://127.0.0.1:7881
     tailscale serve status
 
-El primer endpoint publica la aplicación con HTTPS; el segundo conserva la señalización WebSocket de LiveKit al terminar TLS en Tailscale; el tercero expone el transporte TCP usado por force_tcp. No uses Funnel. La ACL de Tailscale debe permitir a los participantes llegar al nodo y a los puertos 443, 7880 y 7881. El proxy debe sobrescribir X-Forwarded-For y X-Forwarded-Proto; la aplicación queda ligada a loopback para que nadie pueda falsificar esos headers desde la red.
-Las reuniones no requieren una hora final: el acceso queda abierto desde scheduledAt durante MEETING_ACCESS_WINDOW_HOURS horas (24 por defecto). El Compose de producción ejecuta las migraciones antes de la app y mantiene un worker de retención que limpia datos caducados y revoca accesos de invitados expirados.
+El primer endpoint publica la app por HTTPS. El segundo termina TLS para el WebSocket de LiveKit y reenvía TCP a loopback. El tercero publica el transporte TCP de WebRTC. Usa una ACL que permita a los participantes llegar a 443, 7880 y 7881. No uses Funnel.
+
+### Caddy en la interfaz Tailscale
+
+La app y la señalización de LiveKit siguen ligadas a loopback; Caddy termina TLS y reenvía HTTPS a 127.0.0.1:3000 y WSS a 127.0.0.1:7880. Configura LIVEKIT_URL con el nombre MagicDNS y el puerto que escucha Caddy. El certificado debe cubrir ese nombre.
+
+Ejemplo conceptual de Caddy, reemplazando el nombre, la IP y las rutas del certificado:
+
+    NODO.TAILNET.ts.net {
+        bind 100.x.y.z
+        tls /ruta/nodo.crt /ruta/nodo.key
+        reverse_proxy 127.0.0.1:3000 {
+            header_up X-Forwarded-For {http.request.remote.host}
+            header_up X-Real-IP {http.request.remote.host}
+        }
+    }
+
+    NODO.TAILNET.ts.net:7880 {
+        bind 100.x.y.z
+        tls /ruta/nodo.crt /ruta/nodo.key
+        reverse_proxy 127.0.0.1:7880
+    }
+
+En este modo, configura LIVEKIT_RTC_BIND_HOST con la misma IP Tailscale de LIVEKIT_NODE_IP. El puerto 7881 de LiveKit queda accesible solo en esa IP para el transporte de medios. Caddy no reemplaza ese transporte. Si usas tailscale cert, automatiza la renovación e instalación de los archivos de certificado.
+
+No configures un único PUBLISH_HOST para todos los servicios: eso también publicaría la app en la IP Tailscale y permitiría omitir el proxy. El Compose deja la app y la señalización en loopback; solo el puerto RTC puede ligarse a la IP Tailscale.
+
+Con TRUST_PROXY=true, la aplicación toma la IP del último elemento de X-Forwarded-For y no confía en X-Real-IP. En la prueba local, Tailscale Serve eliminó el X-Forwarded-For enviado por el cliente y agregó la IP de Tailscale al final, pero conservó un X-Real-IP falso; la aplicación ignora esta última cabecera. El ejemplo de Caddy sobrescribe ambas cabeceras. La app queda publicada solo en loopback, de modo que los clientes no puedan omitir el proxy. Las cabeceras de identidad de Tailscale Serve no reemplazan las cuentas ni el OTP de esta aplicación.
+
+### Decisiones de autenticación y privacidad
+
+Se mantienen GUEST y OTP: el flujo de invitación admite personas externas a la tailnet y las cuentas siguen usando contraseña. No se asume que la conexión a Tailscale satisfaga el MFA de la cuenta.
+
+E2EE cifra medios y datachannels de LiveKit entre participantes. La clave de cada sala se deriva del secreto de la aplicación y se entrega solo después de comprobar el acceso a la sala. El backend de la aplicación conoce esa clave; PostgreSQL conserva el historial de chat en claro para la app y el texto se consulta mediante su API, sin cifrado E2EE. Por LiveKit se distribuye solo el ID del mensaje. No se graban llamadas en el servidor.
+
+El nombre de la sala se genera en el servidor para cada llamada nueva. El nombre no da permisos de acceso: el backend verifica la membresía antes de emitir un token de LiveKit. La conexión de medios se debe probar por separado del WebSocket, porque el signaling puede funcionar aunque ICE no establezca audio y video.
+
+El pool de Prisma se fija inicialmente en 10 conexiones por proceso mediante DATABASE_URL. El máximo potencial depende de cuántas instancias de app, retención y migración se ejecuten; vuelve a calcularlo antes de escalar.
+
+Antes de dar por aceptado Serve, prueba el WebSocket con el SDK y navegador reales: handshake, query del token sin registrarlo, llamada sostenida, reconexión, audio y video. Luego ejecuta el build y el servidor de producción y revisa la CSP efectiva, incluyendo connect-src para LIVEKIT_URL y worker-src para E2EE.

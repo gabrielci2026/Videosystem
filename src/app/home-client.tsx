@@ -1,11 +1,11 @@
 "use client";
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { createLocalAudioTrack, createLocalScreenTracks, createLocalVideoTrack, Room, RoomEvent, Track, type LocalAudioTrack, type LocalVideoTrack } from "livekit-client";
+import { createLocalAudioTrack, createLocalScreenTracks, createLocalVideoTrack, ExternalE2EEKeyProvider, Room, RoomEvent, Track, type LocalAudioTrack, type LocalVideoTrack } from "livekit-client";
 import { CameraImageUnavailableError, startCameraGuard, type CameraGuard } from "@/lib/camera-guard";
 
 type User = { id: string; email: string; displayName: string; role?: "USER" | "ADMIN" | "GUEST"; passwordChangeRequired?: boolean };
 type Message = { id: string; subject: string; body: string; createdAt: string; sender: { displayName: string; email: string } };
-type ChatEntry = { from: string; text: string };
+type ChatEntry = { id: string; clientMessageId: string | null; senderId: string; from: string; text: string; createdAt: string };
 type GuestInvitation = { email: string; roomName: string; organizerName: string; title: string; accepted: boolean };
 
 type CallSession = {
@@ -514,6 +514,13 @@ async function readJsonResponse(response: Response, fallback: string) {
   try { return JSON.parse(text); } catch { return { error: fallback }; }
 }
 
+function mergeChatEntries(current: ChatEntry[], incoming: ChatEntry[]) {
+  const entries = new Map(current.map((entry) => [entry.id, entry]));
+  for (const entry of incoming) entries.set(entry.id, entry);
+  return [...entries.values()]
+    .sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt))
+    .slice(-200);
+}
 
 function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value: string) => void; guestMode?: boolean; lockedRoom?: string }) {
   const [roomName, setRoomName] = useState(lockedRoom ?? "");
@@ -541,10 +548,8 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [editingMeeting, setEditingMeeting] = useState<{ id: string; title: string; scheduledAt: string } | null>(null);
   const [screenTrack, setScreenTrack] = useState<any | null>(null);
-  const [chatLog, setChatLog] = useState<ChatEntry[]>([
-    { from: "Sistema", text: "La reunión está lista para comenzar." },
-    { from: "Tú", text: "Prueba de audio y video en curso." }
-  ]);
+  const [chatLog, setChatLog] = useState<ChatEntry[]>([]);
+  const pendingChatMessageRef = useRef<{ text: string; clientMessageId: string } | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const meetingStageRef = useRef<HTMLDivElement | null>(null);
   const localScreenRef = useRef<HTMLVideoElement | null>(null);
@@ -615,11 +620,19 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
     if (editingMeeting) dateInput.value = toLocalDateTimeValue(editingMeeting.scheduledAt);
   }, [scheduleOpen, editingMeeting]);
 
+  useEffect(() => {
+    if (lockedRoom) return;
+    const invitedRoom = new URLSearchParams(window.location.search).get("room");
+    if (invitedRoom) setRoomName(invitedRoom);
+  }, [lockedRoom]);
 
   useEffect(() => {
     if (!connected || guestMode) return;
     fetch(`/api/rooms/messages?roomName=${encodeURIComponent(roomName)}`).then(async (response) => {
-      if (response.ok) setChatLog(await response.json());
+      if (response.ok) {
+        const messages = await response.json() as ChatEntry[];
+        setChatLog((current) => mergeChatEntries(current, messages));
+      }
     }).catch(() => setNotice("No se pudo cargar el historial del chat."));
   }, [connected, roomName, guestMode]);
 
@@ -684,10 +697,6 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
 
   const connect = async () => {
     if (callSessionRef.current) return;
-    if (!roomName.trim()) {
-      setNotice("Error: escribe un nombre de sala antes de conectar.");
-      return;
-    }
     // Primero mostrar términos
     setShowTermsModal(true);
   };
@@ -728,22 +737,37 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
         headers: { "Content-Type": "application/json" },
         credentials: "include",
         signal: session.controller.signal,
-        body: JSON.stringify({ roomName })
+        body: JSON.stringify(roomName.trim() ? { roomName } : { createRoom: true })
       });
       const result = await response.json();
       if (!response.ok) {
         closeCall(session, result.error ?? "No se pudo obtener el acceso a la sala.");
         return;
       }
-      if (!result.url || !result.token) {
+      if (!result.url || !result.token || !result.roomName || !result.e2eeKey) {
         closeCall(session, "No se pudo obtener el acceso a la videollamada.");
         return;
       }
+      const resolvedRoomName = result.roomName as string;
+      setRoomName(resolvedRoomName);
+      const activeUrl = new URL(window.location.href);
+      activeUrl.searchParams.set("room", resolvedRoomName);
+      window.history.replaceState({}, document.title, activeUrl.pathname + activeUrl.search + activeUrl.hash);
       await session.camera.waitForImage();
 
-      const connectedRoom = new Room({ adaptiveStream: true, dynacast: true });
+      const keyProvider = new ExternalE2EEKeyProvider();
+      await keyProvider.setKey(result.e2eeKey);
+      const connectedRoom = new Room({
+        adaptiveStream: true,
+        dynacast: true,
+        encryption: {
+          keyProvider,
+          worker: new Worker(new URL("livekit-client/e2ee-worker", import.meta.url)),
+        },
+      });
       nextRoom = connectedRoom;
       session.room = connectedRoom;
+      await connectedRoom.setE2EEEnabled(true);
 
       nextRoom.on(RoomEvent.ParticipantConnected, (participant) => {
         if (callSessionRef.current !== session) return;
@@ -783,12 +807,29 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
       nextRoom.on(RoomEvent.DataReceived, (payload, participant) => {
         if (callSessionRef.current !== session) return;
         try {
-          const entry = JSON.parse(new TextDecoder().decode(payload)) as { text?: string };
-          const text = entry.text;
-          if (!guestMode && participant && typeof text === "string") setChatLog((current) => [...current, { from: participant.name || participant.identity, text }]);
+          const event = JSON.parse(new TextDecoder().decode(payload)) as { type?: string; messageId?: string };
+          if (guestMode || !participant || event.type !== "chat-message" || typeof event.messageId !== "string") return;
+          void fetch(`/api/rooms/messages?roomName=${encodeURIComponent(resolvedRoomName)}&messageId=${encodeURIComponent(event.messageId)}`)
+            .then(async (response) => {
+              if (!response.ok) return;
+              const entry = await response.json() as ChatEntry;
+              if (entry.senderId !== participant.identity) return;
+              setChatLog((current) => mergeChatEntries(current, [entry]));
+            })
+            .catch(() => setNotice("No se pudo confirmar un mensaje recibido."));
         } catch {
           setNotice("Mensaje de sala no valido.");
         }
+      });
+      nextRoom.on(RoomEvent.Reconnected, () => {
+        if (guestMode) return;
+        void fetch(`/api/rooms/messages?roomName=${encodeURIComponent(resolvedRoomName)}`)
+          .then(async (response) => {
+            if (!response.ok) return;
+            const messages = await response.json() as ChatEntry[];
+            setChatLog((current) => mergeChatEntries(current, messages));
+          })
+          .catch(() => setNotice("No se pudo actualizar el historial del chat."));
       });
       nextRoom.on(RoomEvent.TrackMuted, (publication, participant) => {
         if (callSessionRef.current !== session) return;
@@ -844,7 +885,7 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
         ...Array.from(nextRoom.remoteParticipants.values()).map((participant) => ({ id: participant.identity, name: participant.name || "Participante", status: "online" as const })),
       ]);
       joined = true;
-      setNotice(`Conectado a ${roomName}`);
+      setNotice("Conectado a " + resolvedRoomName);
 
     } catch (error: any) {
       // A camera failure/unmount already closed this attempt; preserve its reason.
@@ -1093,15 +1134,36 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
     if (actionLoading) return;
     setActionLoading("chat");
     try {
-    const entry = { from: "Tu", text: value };
-    setChatLog((previous) => [...previous, entry]);
-    const saved = await fetch("/api/rooms/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ roomName, body: value }) }).catch(() => ({ ok: false }));
-    if (!saved.ok) setNotice("El mensaje se mostró localmente, pero no se pudo guardar.");
-    if (room && saved.ok) {
-      void room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ text: value })), { reliable: true });
-    }
-    setMessage("");
-    if (saved.ok) setNotice("Mensaje enviado a la sala.");
+      const pendingMessage = pendingChatMessageRef.current;
+      const clientMessageId = pendingMessage?.text === value ? pendingMessage.clientMessageId : crypto.randomUUID();
+      pendingChatMessageRef.current = { text: value, clientMessageId };
+      const response = await fetch("/api/rooms/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roomName, body: value, clientMessageId }),
+      });
+      const saved = await readJsonResponse(response, "No se pudo guardar el mensaje.");
+      if (!response.ok || typeof saved.id !== "string") {
+        setNotice(saved.error ?? "No se pudo guardar el mensaje.");
+        return;
+      }
+      const entry = saved as ChatEntry;
+      pendingChatMessageRef.current = null;
+      setChatLog((current) => mergeChatEntries(current, [entry]));
+      setMessage("");
+      if (room) {
+        try {
+          await room.localParticipant.publishData(
+            new TextEncoder().encode(JSON.stringify({ type: "chat-message", messageId: entry.id })),
+            { reliable: true },
+          );
+          setNotice("Mensaje enviado a la sala.");
+        } catch {
+          setNotice("El mensaje quedó guardado, pero no se pudo notificar a los demás participantes.");
+        }
+      } else {
+        setNotice("Mensaje guardado.");
+      }
     } catch {
       setNotice("No se pudo enviar el mensaje.");
     } finally {
@@ -1119,11 +1181,12 @@ function Rooms({ setNotice, guestMode = false, lockedRoom }: { setNotice: (value
         <span className={connected ? "live-label" : "count"}>{connected ? "● En vivo" : "Desconectada"}</span>
       </div>
 
-      <p className="muted">{guestMode ? "Has ingresado mediante una invitación. El navegador pedirá acceso a cámara y micrófono." : "Crea o únete a una sala. El navegador pedirá acceso a cámara y micrófono para participar."}</p>
+      <p className="muted">{guestMode ? "Has ingresado mediante una invitación. El navegador pedirá acceso a cámara y micrófono." : "Crea una sala nueva o pega el código generado que recibiste. El navegador pedirá acceso a cámara y micrófono para participar."}</p>
 
       <div className="room-form">
-        <label htmlFor="room-name">Nombre de la sala</label><input id="room-name" value={roomName} onChange={(event) => setRoomName(event.target.value)} placeholder="Ej.: equipo-ventas" readOnly={guestMode} required minLength={3} />
-        <button className="primary" onClick={connect} disabled={connected || connecting}>{connected ? "Conectado" : connecting ? "Verificando cámara..." : "Conectar"}</button>
+        <label htmlFor="room-name">{guestMode ? "Sala" : "Código de sala (opcional)"}</label><input id="room-name" value={roomName} readOnly={guestMode} onChange={(event) => setRoomName(event.target.value)} placeholder={guestMode ? "Sala de la invitación" : "Pega un código o déjalo vacío para crear una sala"} />
+        {!guestMode && !connected && roomName && <button className="link-button" type="button" onClick={() => { setRoomName(""); const url = new URL(window.location.href); url.searchParams.delete("room"); window.history.replaceState({}, document.title, url.pathname + url.search + url.hash); }}>Nueva sala</button>}
+        <button className="primary" onClick={connect} disabled={connected || connecting}>{connected ? "Conectado" : connecting ? "Verificando cámara..." : roomName ? "Entrar a la sala" : "Crear sala"}</button>
       </div>
       {!connected && <div className="device-selector"><label htmlFor="camera-device">Cámara</label><select id="camera-device" value={selectedCamera} onChange={(event) => setSelectedCamera(event.target.value)}><option value="">Cámara predeterminada</option>{cameraDevices.map((device, index) => <option value={device.deviceId} key={device.deviceId}>{device.label || `Cámara ${index + 1}`}</option>)}</select><label htmlFor="microphone-device">Micrófono</label><select id="microphone-device" value={selectedMicrophone} onChange={(event) => setSelectedMicrophone(event.target.value)}><option value="">Micrófono predeterminado</option>{microphoneDevices.map((device, index) => <option value={device.deviceId} key={device.deviceId}>{device.label || `Micrófono ${index + 1}`}</option>)}</select><small className="muted">La cámara se comprobará antes de entrar y debe mostrar una imagen visible.</small></div>}
 

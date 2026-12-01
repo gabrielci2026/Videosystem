@@ -48,11 +48,8 @@ export async function POST(request: Request) {
     title = meeting.title;
     scheduledAt = meeting.scheduledAt;
   } else {
-    const room = await prisma.callRoom.upsert({
-      where: { roomName: parsed.data.roomName },
-      update: {},
-      create: { roomName: parsed.data.roomName, ownerId: organizer.id },
-    });
+    const room = await prisma.callRoom.findUnique({ where: { roomName: parsed.data.roomName } });
+    if (!room) return NextResponse.json({ error: "La sala no existe." }, { status: 404 });
     if (room.ownerId !== organizer.id) {
       return NextResponse.json({ error: "Solo el propietario puede invitar personas" }, { status: 403 });
     }

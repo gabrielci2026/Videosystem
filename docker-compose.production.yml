@@ -37,7 +37,7 @@ services:
       livekit:
         condition: service_started
     ports:
-      - "${PUBLISH_HOST:-127.0.0.1}:3000:3000"
+      - "127.0.0.1:3000:3000"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null --header='x-forwarded-proto: https' http://127.0.0.1:3000/api/health"]
       interval: 30s
@@ -60,14 +60,14 @@ services:
       retries: 12
 
   livekit:
-    image: livekit/livekit-server:v1.9.0
+    image: livekit/livekit-server:v1.9.12
     restart: unless-stopped
     command: --bind 0.0.0.0 --node-ip ${LIVEKIT_NODE_IP:?set LIVEKIT_NODE_IP} --rtc.force_tcp
     environment:
       LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET}"
     ports:
-      - "${PUBLISH_HOST:-127.0.0.1}:7880:7880"
-      - "${PUBLISH_HOST:-127.0.0.1}:7881:7881"
+      - "127.0.0.1:7880:7880"
+      - "${LIVEKIT_RTC_BIND_HOST:-127.0.0.1}:7881:7881"
 
 volumes:
   postgres_production:

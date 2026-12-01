@@ -93,6 +93,7 @@ model RateLimitEntry {
 
 model CallMessage {
   id        String   @id @default(cuid())
+  clientMessageId String? @unique
   roomName  String
   senderId  String
   body      String   @db.VarChar(2000)

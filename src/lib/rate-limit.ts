@@ -1,6 +1,5 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { hashString } from "@/lib/security";
 
 export async function checkRateLimit(key: string, limit: number, windowMs: number) {
   const resetAt = new Date(Date.now() + windowMs);
@@ -31,21 +30,14 @@ export function getClientAddress(request: Request): string | null {
   const requestWithIp = request as Request & { ip?: string };
   const frameworkIp = requestWithIp.ip?.trim();
   if (frameworkIp && /^[a-fA-F0-9:.]+$/.test(frameworkIp)) return frameworkIp;
-  // Only trust headers after the app is bound behind a trusted proxy. The last
-  // X-Forwarded-For entry is the proxy's immediate client in the usual chain.
+  // Only trust headers when the app is reachable solely through a trusted proxy
+  // that discards client-supplied forwarding headers and writes its own values.
   if (process.env.TRUST_PROXY === "true") {
-    const realIp = request.headers.get("x-real-ip")?.trim();
-    if (realIp && /^[a-fA-F0-9:.]+$/.test(realIp)) return realIp;
     const forwarded = request.headers.get("x-forwarded-for")?.split(",").map((value) => value.trim()).filter(Boolean);
     const forwardedIp = forwarded?.at(-1);
     if (forwardedIp && /^[a-fA-F0-9:.]+$/.test(forwardedIp)) return forwardedIp;
     // Never turn an unknown proxy address into one shared global bucket.
     return null;
   }
-  const fingerprint = [
-    request.headers.get("user-agent") ?? "",
-    request.headers.get("accept-language") ?? "",
-    request.headers.get("sec-ch-ua") ?? "",
-  ].join("|").slice(0, 256);
-  return fingerprint !== "||" ? "fingerprint:" + hashString(fingerprint) : null;
+  return null;
 }
